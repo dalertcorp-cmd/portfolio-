@@ -140,12 +140,12 @@ if not catalog_options:
 options_by_id = {option["id"]: option for option in catalog_options}
 instrument_ids = list(options_by_id)
 selected_universes = st.multiselect(
-    "Filter portfolio assets by universe",
+    "Include assets from these universes (combined)",
     options=[*INDEX_UNIVERSES, ALL_T212],
-    default=list(INDEX_UNIVERSES),
+    default=[*INDEX_UNIVERSES, ALL_T212],
     help=(
-        "Index groups are matched against Trading 212 instruments. "
-        "Choose All Trading 212 instruments to disable index filtering."
+        "Selections are combined: assets from any selected universe are included. "
+        "Index constituents are matched to available Trading 212 listings."
     ),
 )
 portfolio_options = filter_t212_instruments(
@@ -194,7 +194,7 @@ selected_assets = st.multiselect(
         f"{portfolio_option_by_id[option_id]['name']} "
         f"({portfolio_option_by_id[option_id]['ticker']}) · "
         f"{portfolio_option_by_id[option_id]['currency']} · "
-        f"{', '.join(portfolio_option_by_id[option_id].get('universes', []))}"
+        f"{', '.join(portfolio_option_by_id[option_id].get('universes', [])) or 'Trading 212'}"
         + ("" if portfolio_option_by_id[option_id]["mapped"] else " · Yahoo ticker guessed")
     ),
 )
