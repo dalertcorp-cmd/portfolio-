@@ -48,6 +48,26 @@ class TickerMapperTests(unittest.TestCase):
         self.assertEqual(by_symbol["VWRA.L"]["source"], "Trading 212")
         self.assertNotIn("VWCE.DE", by_symbol)
 
+    def test_unmapped_trading212_instruments_stay_selectable(self) -> None:
+        options = self.mapper.instrument_options(
+            "USD",
+            [
+                {"ticker": "NVDA_US_EQ", "currencyCode": "USD", "name": "NVIDIA"},
+                {"ticker": "UNLISTED_US_EQ", "currencyCode": "USD", "name": "New Listing"},
+                {"ticker": "VWCE_DE_EQ", "currencyCode": "EUR", "name": "Euro Listing"},
+            ],
+        )
+        t212_options = [option for option in options if option["source"] == "Trading 212"]
+        by_ticker = {option["ticker"]: option for option in t212_options}
+        self.assertEqual(set(by_ticker), {"NVDA_US_EQ", "UNLISTED_US_EQ"})
+        self.assertEqual(by_ticker["NVDA_US_EQ"]["symbol"], "NVDA")
+        self.assertFalse(by_ticker["NVDA_US_EQ"]["mapped"])
+        self.assertEqual(by_ticker["UNLISTED_US_EQ"]["symbol"], "UNLISTED")
+
+    def test_exchange_suffixes_guess_yahoo_symbols(self) -> None:
+        self.assertEqual(self.mapper.resolve_instrument("VUSA_GB_EQ", "GBP"), "VUSA.L")
+        self.assertEqual(self.mapper.resolve_instrument("ASML_NL_EQ", "EUR"), "ASML.AS")
+
 
 if __name__ == "__main__":
     unittest.main()
