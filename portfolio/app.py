@@ -23,15 +23,27 @@ mapper = TickerMapper(Path(__file__).parent / "data" / "ticker_map.json")
 yahoo = YahooFinanceClient()
 t212 = Trading212Client.from_environment()
 
+if t212.enabled and "t212_instruments" not in st.session_state:
+    try:
+        st.session_state.t212_instruments = t212.get_instruments()
+        st.session_state.t212_instrument_error = None
+    except Exception as exc:
+        st.session_state.t212_instruments = []
+        st.session_state.t212_instrument_error = str(exc)
+else:
+    st.session_state.setdefault("t212_instruments", [])
+    st.session_state.setdefault("t212_instrument_error", None)
+
 with st.sidebar:
     st.header("Simulation")
     default_end = date.today()
     default_start = default_end - timedelta(days=365 * 5)
     start_date = st.date_input("Start date", default_start)
     end_date = st.date_input("End date", default_end)
+    currency = st.selectbox("Trading 212 / portfolio quote currency", ["USD", "EUR"], index=0)
     mode_label = st.radio("Allocation mode", ["Buy & Hold", "Periodic Rebalance"])
     mode = AllocationMode.BUY_AND_HOLD if mode_label == "Buy & Hold" else AllocationMode.PERIODIC
-    capital = st.number_input("Initial capital", min_value=0.01, value=10_000.0, step=500.0)
+    capital = st.number_input(f"Initial capital ({currency})", min_value=0.01, value=10_000.0, step=500.0)
     frequency = RebalanceFrequency.MONTHLY
     contribution = 0.0
     policy = ContributionPolicy.UNDERWEIGHT_FIRST
@@ -39,7 +51,9 @@ with st.sidebar:
         frequency = RebalanceFrequency(
             st.selectbox("Rebalance frequency", [item.value for item in RebalanceFrequency], index=1)
         )
-        contribution = st.number_input("Contribution on each rebalance date", min_value=0.0, value=0.0, step=100.0)
+        contribution = st.number_input(
+            f"Contribution on each rebalance date ({currency})", min_value=0.0, value=0.0, step=100.0
+        )
         policy = ContributionPolicy(
             st.selectbox(
                 "Rebalance/contribution method",
@@ -55,16 +69,71 @@ if start_date >= end_date:
     st.error("Start date must be earlier than end date.")
     st.stop()
 
-if "assets" not in st.session_state:
-    st.session_state.assets = {"AAPL": 0.5, "MSFT": 0.5}
+st.subheader("Portfolio and benchmark")
+st.caption(
+    f"The {currency} setting filters instruments by their quote currency and labels cash amounts. "
+    "Historical prices are downloaded from Yahoo Finance in each instrument's listed currency; "
+    "the app does not perform FX conversion."
+)
+if st.session_state.t212_instrument_error:
+    st.warning(f"Could not load the Trading 212 instrument list: {st.session_state.t212_instrument_error}")
+instrument_options = mapper.instrument_options(
+    currency, st.session_state.t212_instruments
+)
+if not instrument_options:
+    st.error(f"No mapped instruments are available in {currency}.")
+    st.stop()
 
-col_assets, col_bench = st.columns([3, 1])
-with col_assets:
-    st.subheader("Portfolio assets")
-    asset_text = st.text_input("Tickers and target weights (comma-separated)", "AAPL:50, MSFT:50")
-    st.caption("Weights are percentages; target allocations must sum to 100%.")
-with col_bench:
-    benchmark = st.text_input("Benchmark ticker", "SPY").strip().upper()
+symbol_options = [option["symbol"] for option in instrument_options]
+option_by_symbol = {option["symbol"]: option for option in instrument_options}
+portfolio_defaults = [symbol for symbol in (["AAPL", "MSFT"] if currency == "USD" else ["VWCE.DE"]) if symbol in symbol_options]
+if not portfolio_defaults:
+    portfolio_defaults = [symbol_options[0]]
+selected_assets = st.multiselect(
+    "Choose portfolio assets",
+    options=symbol_options,
+    default=portfolio_defaults,
+    format_func=lambda symbol: (
+        f"{option_by_symbol[symbol]['name']} ({symbol}) · {option_by_symbol[symbol]['currency']} · "
+        f"{option_by_symbol[symbol]['source']}"
+    ),
+)
+benchmark_default = "SPY" if currency == "USD" else "VWCE.DE"
+benchmark = st.selectbox(
+    "Benchmark",
+    options=symbol_options,
+    index=symbol_options.index(benchmark_default) if benchmark_default in symbol_options else 0,
+    format_func=lambda symbol: (
+        f"{option_by_symbol[symbol]['name']} ({symbol}) · {option_by_symbol[symbol]['currency']}"
+    ),
+)
+include_benchmark = st.checkbox(
+    "Include the benchmark as one of my portfolio assets",
+    value=benchmark in selected_assets,
+)
+portfolio_symbols = list(selected_assets)
+if include_benchmark and benchmark not in portfolio_symbols:
+    portfolio_symbols.append(benchmark)
+if portfolio_symbols:
+    st.caption("Enter each portfolio target weight. The total must equal 100%.")
+    weight_columns = st.columns(min(len(portfolio_symbols), 4))
+    target_percentages: dict[str, float] = {}
+    equal_weight = 100.0 / len(portfolio_symbols)
+    for position, symbol in enumerate(portfolio_symbols):
+        with weight_columns[position % len(weight_columns)]:
+            target_percentages[symbol] = st.number_input(
+                f"{symbol} target weight (%)",
+                min_value=0.0,
+                max_value=100.0,
+                value=round(equal_weight, 2),
+                step=1.0,
+                key=f"weight_{currency}_{symbol}",
+            )
+    weight_total = sum(target_percentages.values())
+    st.caption(f"Target weight total: {weight_total:.2f}%")
+else:
+    target_percentages = {}
+    st.info("Select at least one asset, or enable benchmark inclusion.")
 
 st.subheader("Data providers")
 provider_col, refresh_col = st.columns([4, 1])
@@ -91,28 +160,26 @@ with st.expander("Trading 212 account and instrument data"):
 run = st.button("Run performance analysis", type="primary")
 if run:
     try:
-        holdings: dict[str, float] = {}
-        for item in asset_text.split(","):
-            symbol, separator, weight = item.strip().partition(":")
-            if not separator:
-                raise ValueError(f"Expected TICKER:WEIGHT, received {item!r}.")
-            mapped_symbol = mapper.to_yahoo(symbol.strip())
-            holdings[mapped_symbol] = float(weight.strip()) / 100.0
+        if not portfolio_symbols:
+            raise ValueError("Select at least one portfolio asset.")
+        holdings = {
+            symbol: weight / 100.0
+            for symbol, weight in target_percentages.items()
+        }
         if not holdings:
             raise ValueError("Add at least one portfolio asset.")
-        if abs(sum(holdings.values()) - 1.0) > 1e-8:
-            raise ValueError("Target weights must sum to 100%.")
-        benchmark_symbol = mapper.to_yahoo(benchmark)
+        if abs(sum(holdings.values()) - 1.0) > 1e-6:
+            raise ValueError(f"Target weights must sum to 100% (currently {sum(target_percentages.values()):.2f}%).")
+        benchmark_symbol = benchmark
         symbols = list(dict.fromkeys([*holdings.keys(), benchmark_symbol]))
         currencies = {symbol: mapper.currency_for_yahoo(symbol) for symbol in symbols}
-        currency_warning = mapper.currency_warning(currencies)
-        if currency_warning:
-            raise ValueError(currency_warning + " FX conversion is not yet implemented.")
-        unknown_currencies = [symbol for symbol, currency in currencies.items() if currency is None]
-        if unknown_currencies:
-            st.warning(
-                "Quote currency is not configured for {}. Confirm these symbols use the same currency; "
-                "automatic FX conversion is not available in this MVP.".format(", ".join(unknown_currencies))
+        wrong_currency = [
+            symbol for symbol, quote_currency in currencies.items()
+            if quote_currency and quote_currency != currency
+        ]
+        if wrong_currency:
+            raise ValueError(
+                f"Selected instruments must be quoted in {currency}: {', '.join(wrong_currency)}."
             )
         raw = yahoo.download_history(
             symbols,
