@@ -55,7 +55,24 @@ class UniverseFilterTests(unittest.TestCase):
 
     def test_all_t212_mode_does_not_apply_constituent_matching(self) -> None:
         result = filter_t212_instruments(self.instruments, self.constituents, [ALL_T212])
-        self.assertEqual({item["id"] for item in result}, {item["id"] for item in self.instruments})
+        self.assertEqual(
+            {item["id"] for item in result},
+            {"t212:AAPL_US_EQ", "t212:VUSA_GB_EQ"},
+        )
+
+    def test_selected_index_and_all_t212_are_combined_as_a_union(self) -> None:
+        result = filter_t212_instruments(
+            self.instruments,
+            self.constituents,
+            [SP500, FTSE_ALL_WORLD, ALL_T212],
+        )
+        self.assertEqual(
+            {item["id"] for item in result},
+            {"t212:AAPL_US_EQ", "t212:VUSA_GB_EQ"},
+        )
+        memberships = {item["ticker"]: item["universes"] for item in result}
+        self.assertEqual(memberships["AAPL_US_EQ"], [SP500])
+        self.assertEqual(memberships["VUSA_GB_EQ"], [FTSE_ALL_WORLD])
 
     def test_no_selected_universe_returns_no_index_matches(self) -> None:
         self.assertEqual(filter_t212_instruments(self.instruments, self.constituents, []), [])
