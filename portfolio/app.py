@@ -12,6 +12,15 @@ import streamlit as st
 from analytics.metrics import summary_metrics
 from data.ticker_mapper import TickerMapper
 from data.t212_client import Trading212Client
+from data.universe_client import (
+    ALL_T212,
+    FTSE_ALL_WORLD,
+    INDEX_UNIVERSES,
+    NASDAQ,
+    SP500,
+    ConstituentUniverseClient,
+    filter_t212_instruments,
+)
 from data.yf_client import YahooFinanceClient
 from engine.simulator import AllocationMode, ContributionPolicy, RebalanceFrequency, simulate
 
@@ -33,6 +42,24 @@ if t212.enabled and "t212_instruments" not in st.session_state:
 else:
     st.session_state.setdefault("t212_instruments", [])
     st.session_state.setdefault("t212_instrument_error", None)
+
+universe_client = ConstituentUniverseClient()
+if "constituent_data" not in st.session_state:
+    constituent_data: dict[str, list[dict[str, str]]] = {}
+    constituent_errors: dict[str, str] = {}
+    loaders = {
+        SP500: universe_client.load_sp500,
+        NASDAQ: universe_client.load_nasdaq,
+        FTSE_ALL_WORLD: universe_client.load_ftse_all_world,
+    }
+    with st.spinner("Loading S&P 500, Nasdaq, and FTSE All-World constituents..."):
+        for universe, load in loaders.items():
+            try:
+                constituent_data[universe] = load()
+            except Exception as exc:
+                constituent_errors[universe] = str(exc)
+    st.session_state.constituent_data = constituent_data
+    st.session_state.constituent_errors = constituent_errors
 
 with st.sidebar:
     st.header("Simulation")
@@ -85,33 +112,74 @@ if t212.enabled and st.button("Reload Trading 212 instrument list"):
     except Exception as exc:
         st.session_state.t212_instrument_error = str(exc)
         st.error(f"Could not reload Trading 212 instruments: {exc}")
-instrument_options = mapper.instrument_options(
+
+if st.button("Reload public constituent lists"):
+    st.cache_data.clear()
+    st.session_state.pop("constituent_data", None)
+    st.session_state.pop("constituent_errors", None)
+    st.rerun()
+
+for universe, error in st.session_state.constituent_errors.items():
+    st.warning(f"Could not load {universe} constituents: {error}")
+constituent_counts = {
+    universe: len(st.session_state.constituent_data.get(universe, []))
+    for universe in INDEX_UNIVERSES
+}
+st.caption(
+    "Public lists loaded: "
+    + " · ".join(f"{universe}: {count:,}" for universe, count in constituent_counts.items())
+)
+
+catalog_options = mapper.instrument_options(
     currency, st.session_state.t212_instruments
 )
-if not instrument_options:
+if not catalog_options:
     st.error(f"No instruments are available in {currency}.")
     st.stop()
 
-options_by_id = {option["id"]: option for option in instrument_options}
+options_by_id = {option["id"]: option for option in catalog_options}
 instrument_ids = list(options_by_id)
+selected_universes = st.multiselect(
+    "Filter portfolio assets by universe",
+    options=[*INDEX_UNIVERSES, ALL_T212],
+    default=list(INDEX_UNIVERSES),
+    help=(
+        "Index groups are matched against Trading 212 instruments. "
+        "Choose All Trading 212 instruments to disable index filtering."
+    ),
+)
+portfolio_options = filter_t212_instruments(
+    catalog_options,
+    st.session_state.constituent_data,
+    selected_universes,
+)
+portfolio_ids = [option["id"] for option in portfolio_options]
+portfolio_option_by_id = {option["id"]: option for option in portfolio_options}
+if not portfolio_options:
+    st.error(
+        "No Trading 212 instruments matched the selected index universes and quote currency. "
+        "Check API access and currency selection, or choose All Trading 212 instruments."
+    )
+    st.stop()
+
 portfolio_defaults = [
     option["id"]
-    for option in instrument_options
+    for option in portfolio_options
     if (
         option["ticker"] in (["AAPL", "MSFT"] if currency == "USD" else ["VWCE.DE"])
         or option["symbol"] in (["AAPL", "MSFT"] if currency == "USD" else ["VWCE.DE"])
     )
 ]
 if not portfolio_defaults:
-    portfolio_defaults = [instrument_ids[0]]
+    portfolio_defaults = [portfolio_ids[0]]
 if t212.enabled and st.session_state.t212_instruments:
-    t212_count = sum(option["source"] == "Trading 212" for option in instrument_options)
+    t212_count = sum(option["source"] == "Trading 212" for option in portfolio_options)
     guessed_count = sum(
         option["source"] == "Trading 212" and not option["mapped"]
-        for option in instrument_options
+        for option in portfolio_options
     )
     st.caption(
-        f"Loaded {t212_count} Trading 212 instruments quoted in {currency}. "
+        f"Matched {t212_count} Trading 212 instruments in the selected universes and quoted in {currency}. "
         f"{guessed_count} use a guessed Yahoo ticker. All listed instruments remain selectable; "
         "Yahoo price availability is checked when you run the analysis."
     )
@@ -120,20 +188,21 @@ elif not t212.enabled:
 
 selected_assets = st.multiselect(
     "Choose portfolio assets",
-    options=instrument_ids,
+    options=portfolio_ids,
     default=portfolio_defaults,
     format_func=lambda option_id: (
-        f"{options_by_id[option_id]['name']} "
-        f"({options_by_id[option_id]['ticker']}) · {options_by_id[option_id]['currency']} · "
-        f"{options_by_id[option_id]['source']}"
-        + ("" if options_by_id[option_id]["mapped"] else " · Yahoo ticker guessed")
+        f"{portfolio_option_by_id[option_id]['name']} "
+        f"({portfolio_option_by_id[option_id]['ticker']}) · "
+        f"{portfolio_option_by_id[option_id]['currency']} · "
+        f"{', '.join(portfolio_option_by_id[option_id].get('universes', []))}"
+        + ("" if portfolio_option_by_id[option_id]["mapped"] else " · Yahoo ticker guessed")
     ),
 )
 benchmark_default_ticker = "SPY" if currency == "USD" else "VWCE.DE"
 benchmark_default = next(
     (
         option["id"]
-        for option in instrument_options
+        for option in catalog_options
         if option["ticker"] == benchmark_default_ticker or option["symbol"] == benchmark_default_ticker
     ),
     instrument_ids[0],
