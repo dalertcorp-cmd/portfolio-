@@ -1,30 +1,36 @@
 {
   "SPY": {
+    "name": "SPDR S&P 500 ETF Trust",
     "aliases": ["SPY.US"],
     "currency": "USD",
     "isin": ["US78462F1030"]
   },
   "VWCE.DE": {
+    "name": "Vanguard FTSE All-World UCITS ETF (EUR)",
     "aliases": ["VWCE", "Vanguard FTSE All-World UCITS ETF"],
     "currency": "EUR",
     "isin": ["IE00BK5BQT80"]
   },
   "VWRA.L": {
+    "name": "Vanguard FTSE All-World UCITS ETF (USD)",
     "aliases": ["VWRA"],
     "currency": "USD",
     "isin": ["IE00BK5BQT80"]
   },
   "^GSPC": {
+    "name": "S&P 500 Index",
     "aliases": ["S&P 500"],
     "currency": "USD",
     "isin": []
   },
   "AAPL": {
+    "name": "Apple Inc.",
     "aliases": [],
     "currency": "USD",
     "isin": ["US0378331005"]
   },
   "MSFT": {
+    "name": "Microsoft Corporation",
     "aliases": [],
     "currency": "USD",
     "isin": ["US5949181045"]
