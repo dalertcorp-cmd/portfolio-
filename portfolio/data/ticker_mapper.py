@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+from typing import Any
 
 
 class TickerMapper:
@@ -16,8 +18,20 @@ class TickerMapper:
             self.mapping = {}
         self._aliases: dict[str, str] = {}
         for yahoo_symbol, metadata in self.mapping.items():
-            for alias in [yahoo_symbol, *metadata.get("aliases", []), *metadata.get("isin", [])]:
+            for alias in [
+                yahoo_symbol,
+                *metadata.get("aliases", []),
+                *self._isin_values(metadata.get("isin")),
+            ]:
                 self._aliases[str(alias).upper()] = yahoo_symbol
+
+    @staticmethod
+    def _isin_values(value: object) -> list[str]:
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, list):
+            return [str(item) for item in value]
+        return []
 
     def to_yahoo(self, symbol: str) -> str:
         """Return canonical Yahoo Finance ticker for a known alias, otherwise unchanged."""
@@ -35,7 +49,15 @@ class TickerMapper:
     def resolve_instrument(
         self, ticker: str, currency: str, isin: str | None = None
     ) -> str:
-        """Resolve a Trading 212 instrument to a Yahoo symbol in the same currency."""
+        """Resolve a Trading 212 instrument, guessing a Yahoo ticker if unmapped."""
+        mapped = self._mapped_instrument(ticker, currency, isin)
+        if mapped:
+            return mapped
+        return self._guess_yahoo_symbol(ticker)
+
+    def _mapped_instrument(
+        self, ticker: str, currency: str, isin: str | None = None
+    ) -> str | None:
         normalized_ticker = ticker.strip().upper()
         direct_match = self._aliases.get(normalized_ticker)
         if direct_match and self.currency_for_yahoo(direct_match) == currency.upper():
@@ -46,30 +68,66 @@ class TickerMapper:
                 symbol
                 for symbol, metadata in self.mapping.items()
                 if currency.upper() == str(metadata.get("currency", "")).upper()
-                and isin.upper() in {str(value).upper() for value in metadata.get("isin", [])}
+                and isin.upper()
+                in {value.upper() for value in self._isin_values(metadata.get("isin"))}
             ]
             if len(matches) == 1:
                 return matches[0]
 
         if self.currency_for_yahoo(normalized_ticker) == currency.upper():
             return normalized_ticker
-        raise ValueError(f"No Yahoo Finance mapping for Trading 212 instrument {ticker} ({currency}).")
+        return None
+
+    @staticmethod
+    def _guess_yahoo_symbol(ticker: str) -> str:
+        """Translate common Trading 212 exchange suffixes to Yahoo ticker suffixes."""
+        normalized = ticker.strip().upper()
+        match = re.fullmatch(r"(.+)_([A-Z]{2})_EQ", normalized)
+        if not match:
+            return normalized
+        base, exchange = match.groups()
+        suffixes = {
+            "US": "",
+            "GB": ".L",
+            "DE": ".DE",
+            "NL": ".AS",
+            "FR": ".PA",
+            "IT": ".MI",
+            "CH": ".SW",
+            "ES": ".MC",
+            "AT": ".VI",
+            "BE": ".BR",
+            "PL": ".WA",
+            "SE": ".ST",
+            "DK": ".CO",
+            "FI": ".HE",
+            "NO": ".OL",
+            "CA": ".TO",
+            "AU": ".AX",
+            "HK": ".HK",
+            "SG": ".SI",
+        }
+        return f"{base}{suffixes[exchange]}" if exchange in suffixes else base
 
     def instrument_options(
         self,
         currency: str,
-        trading212_instruments: list[dict[str, object]] | None = None,
-    ) -> list[dict[str, str]]:
-        """Build selectable same-currency options from T212 metadata and local mappings."""
+        trading212_instruments: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """List every same-currency T212 instrument plus unmapped benchmark fallbacks."""
         normalized_currency = currency.upper()
-        options: dict[str, dict[str, str]] = {}
+        options: dict[str, dict[str, Any]] = {}
         for symbol, metadata in self.mapping.items():
             if str(metadata.get("currency", "")).upper() == normalized_currency:
-                options[symbol] = {
+                options[f"map:{symbol}"] = {
+                    "id": f"map:{symbol}",
                     "symbol": symbol,
+                    "ticker": symbol,
                     "name": str(metadata.get("name", symbol)),
                     "currency": normalized_currency,
                     "source": "Ticker map",
+                    "instrument_type": "Benchmark / mapped instrument",
+                    "mapped": True,
                 }
 
         for instrument in trading212_instruments or []:
@@ -82,20 +140,38 @@ class TickerMapper:
             ).upper()
             if not ticker or instrument_currency != normalized_currency:
                 continue
-            isin_value = instrument.get("isin")
-            isin = str(isin_value) if isin_value else None
-            try:
-                yahoo_symbol = self.resolve_instrument(ticker, instrument_currency, isin)
-            except ValueError:
-                continue
-            options[yahoo_symbol] = {
+            isin_values = self._isin_values(instrument.get("isin"))
+            isin = isin_values[0] if isin_values else None
+            mapped_symbol = self._mapped_instrument(ticker, instrument_currency, isin)
+            yahoo_symbol = mapped_symbol or self._guess_yahoo_symbol(ticker)
+            option_id = f"t212:{ticker}"
+            options[option_id] = {
+                "id": option_id,
                 "symbol": yahoo_symbol,
-                "name": str(instrument.get("name") or yahoo_symbol),
+                "ticker": ticker,
+                "name": str(instrument.get("name") or instrument.get("shortName") or ticker),
                 "currency": normalized_currency,
                 "source": "Trading 212",
+                "instrument_type": str(instrument.get("type") or "Equity"),
+                "isin": isin or "",
+                "mapped": mapped_symbol is not None,
             }
 
-        return sorted(options.values(), key=lambda item: (item["name"].casefold(), item["symbol"]))
+        represented_symbols = {
+            option["symbol"]
+            for option in options.values()
+            if option["source"] == "Trading 212"
+        }
+        return sorted(
+            [
+                option
+                for option in options.values()
+                if option["source"] == "Trading 212"
+                or option["symbol"].startswith("^")
+                or option["symbol"] not in represented_symbols
+            ],
+            key=lambda item: (item["name"].casefold(), item["ticker"]),
+        )
 
     def currencies_match(self, currencies: list[str | None]) -> bool:
         """Check that every known currency in a set matches the first known currency."""
