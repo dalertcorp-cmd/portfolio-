@@ -186,12 +186,11 @@ def filter_t212_instruments(
     constituents: dict[str, list[dict[str, str]]],
     selected_universes: list[str],
 ) -> list[dict[str, Any]]:
-    """Return Trading 212 instruments intersecting any selected constituent list."""
-    if ALL_T212 in selected_universes:
-        return [dict(instrument, universes=[]) for instrument in instruments]
-
+    """Return the union of selected universes, limited to available broker instruments."""
+    include_all_t212 = ALL_T212 in selected_universes
+    has_t212_catalog = any(item.get("source") == "Trading 212" for item in instruments)
     selected = [universe for universe in selected_universes if universe in INDEX_UNIVERSES]
-    if not selected:
+    if not selected and not include_all_t212:
         return []
 
     membership_keys: dict[str, tuple[set[str], set[str]]] = {}
@@ -210,6 +209,8 @@ def filter_t212_instruments(
     filtered: list[dict[str, Any]] = []
     for instrument in instruments:
         if instrument.get("source") != "Trading 212":
+            if include_all_t212 and not has_t212_catalog:
+                filtered.append(dict(instrument, universes=[]))
             continue
         isin = str(instrument.get("isin") or "").upper()
         instrument_symbols = {
@@ -222,6 +223,6 @@ def filter_t212_instruments(
             universe_isins, universe_symbols = membership_keys[universe]
             if (isin and isin in universe_isins) or instrument_symbols.intersection(universe_symbols):
                 matched.append(universe)
-        if matched:
+        if matched or include_all_t212:
             filtered.append(dict(instrument, universes=matched))
     return filtered
