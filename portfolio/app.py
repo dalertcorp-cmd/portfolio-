@@ -77,57 +77,99 @@ st.caption(
 )
 if st.session_state.t212_instrument_error:
     st.warning(f"Could not load the Trading 212 instrument list: {st.session_state.t212_instrument_error}")
+if t212.enabled and st.button("Reload Trading 212 instrument list"):
+    try:
+        st.session_state.t212_instruments = t212.get_instruments()
+        st.session_state.t212_instrument_error = None
+        st.rerun()
+    except Exception as exc:
+        st.session_state.t212_instrument_error = str(exc)
+        st.error(f"Could not reload Trading 212 instruments: {exc}")
 instrument_options = mapper.instrument_options(
     currency, st.session_state.t212_instruments
 )
 if not instrument_options:
-    st.error(f"No mapped instruments are available in {currency}.")
+    st.error(f"No instruments are available in {currency}.")
     st.stop()
 
-symbol_options = [option["symbol"] for option in instrument_options]
-option_by_symbol = {option["symbol"]: option for option in instrument_options}
-portfolio_defaults = [symbol for symbol in (["AAPL", "MSFT"] if currency == "USD" else ["VWCE.DE"]) if symbol in symbol_options]
+options_by_id = {option["id"]: option for option in instrument_options}
+instrument_ids = list(options_by_id)
+portfolio_defaults = [
+    option["id"]
+    for option in instrument_options
+    if (
+        option["ticker"] in (["AAPL", "MSFT"] if currency == "USD" else ["VWCE.DE"])
+        or option["symbol"] in (["AAPL", "MSFT"] if currency == "USD" else ["VWCE.DE"])
+    )
+]
 if not portfolio_defaults:
-    portfolio_defaults = [symbol_options[0]]
+    portfolio_defaults = [instrument_ids[0]]
+if t212.enabled and st.session_state.t212_instruments:
+    t212_count = sum(option["source"] == "Trading 212" for option in instrument_options)
+    guessed_count = sum(
+        option["source"] == "Trading 212" and not option["mapped"]
+        for option in instrument_options
+    )
+    st.caption(
+        f"Loaded {t212_count} Trading 212 instruments quoted in {currency}. "
+        f"{guessed_count} use a guessed Yahoo ticker. All listed instruments remain selectable; "
+        "Yahoo price availability is checked when you run the analysis."
+    )
+elif not t212.enabled:
+    st.info("The complete Trading 212 catalogue requires API credentials. Showing the included sample instruments.")
+
 selected_assets = st.multiselect(
     "Choose portfolio assets",
-    options=symbol_options,
+    options=instrument_ids,
     default=portfolio_defaults,
-    format_func=lambda symbol: (
-        f"{option_by_symbol[symbol]['name']} ({symbol}) · {option_by_symbol[symbol]['currency']} · "
-        f"{option_by_symbol[symbol]['source']}"
+    format_func=lambda option_id: (
+        f"{options_by_id[option_id]['name']} "
+        f"({options_by_id[option_id]['ticker']}) · {options_by_id[option_id]['currency']} · "
+        f"{options_by_id[option_id]['source']}"
+        + ("" if options_by_id[option_id]["mapped"] else " · Yahoo ticker guessed")
     ),
 )
-benchmark_default = "SPY" if currency == "USD" else "VWCE.DE"
+benchmark_default_ticker = "SPY" if currency == "USD" else "VWCE.DE"
+benchmark_default = next(
+    (
+        option["id"]
+        for option in instrument_options
+        if option["ticker"] == benchmark_default_ticker or option["symbol"] == benchmark_default_ticker
+    ),
+    instrument_ids[0],
+)
 benchmark = st.selectbox(
     "Benchmark",
-    options=symbol_options,
-    index=symbol_options.index(benchmark_default) if benchmark_default in symbol_options else 0,
-    format_func=lambda symbol: (
-        f"{option_by_symbol[symbol]['name']} ({symbol}) · {option_by_symbol[symbol]['currency']}"
+    options=instrument_ids,
+    index=instrument_ids.index(benchmark_default),
+    format_func=lambda option_id: (
+        f"{options_by_id[option_id]['name']} "
+        f"({options_by_id[option_id]['ticker']}) · {options_by_id[option_id]['currency']}"
+        + ("" if options_by_id[option_id]["mapped"] else " · Yahoo ticker guessed")
     ),
 )
 include_benchmark = st.checkbox(
     "Include the benchmark as one of my portfolio assets",
     value=benchmark in selected_assets,
 )
-portfolio_symbols = list(selected_assets)
-if include_benchmark and benchmark not in portfolio_symbols:
-    portfolio_symbols.append(benchmark)
-if portfolio_symbols:
+portfolio_option_ids = list(selected_assets)
+if include_benchmark and benchmark not in portfolio_option_ids:
+    portfolio_option_ids.append(benchmark)
+if portfolio_option_ids:
     st.caption("Enter each portfolio target weight. The total must equal 100%.")
-    weight_columns = st.columns(min(len(portfolio_symbols), 4))
+    weight_columns = st.columns(min(len(portfolio_option_ids), 4))
     target_percentages: dict[str, float] = {}
-    equal_weight = 100.0 / len(portfolio_symbols)
-    for position, symbol in enumerate(portfolio_symbols):
+    equal_weight = 100.0 / len(portfolio_option_ids)
+    for position, option_id in enumerate(portfolio_option_ids):
+        option = options_by_id[option_id]
         with weight_columns[position % len(weight_columns)]:
-            target_percentages[symbol] = st.number_input(
-                f"{symbol} target weight (%)",
+            target_percentages[option_id] = st.number_input(
+                f"{option['ticker']} target weight (%)",
                 min_value=0.0,
                 max_value=100.0,
                 value=round(equal_weight, 2),
                 step=1.0,
-                key=f"weight_{currency}_{symbol}",
+                key=f"weight_{currency}_{option_id}",
             )
     weight_total = sum(target_percentages.values())
     st.caption(f"Target weight total: {weight_total:.2f}%")
@@ -160,17 +202,32 @@ with st.expander("Trading 212 account and instrument data"):
 run = st.button("Run performance analysis", type="primary")
 if run:
     try:
-        if not portfolio_symbols:
+        if not portfolio_option_ids:
             raise ValueError("Select at least one portfolio asset.")
-        holdings = {
-            symbol: weight / 100.0
-            for symbol, weight in target_percentages.items()
-        }
+        holdings: dict[str, float] = {}
+        for option_id, weight in target_percentages.items():
+            option = options_by_id[option_id]
+            symbol = option["symbol"]
+            if not symbol:
+                raise ValueError(
+                    f"No Yahoo Finance ticker could be inferred for {option['ticker']}; "
+                    "add an explicit mapping in data/ticker_map.json."
+                )
+            if symbol in holdings:
+                raise ValueError(
+                    f"Multiple selected instruments map to Yahoo ticker {symbol}; select only one listing."
+                )
+            holdings[symbol] = weight / 100.0
         if not holdings:
             raise ValueError("Add at least one portfolio asset.")
         if abs(sum(holdings.values()) - 1.0) > 1e-6:
             raise ValueError(f"Target weights must sum to 100% (currently {sum(target_percentages.values()):.2f}%).")
-        benchmark_symbol = benchmark
+        benchmark_option = options_by_id[benchmark]
+        benchmark_symbol = benchmark_option["symbol"]
+        if not benchmark_symbol:
+            raise ValueError(
+                f"No Yahoo Finance ticker could be inferred for benchmark {benchmark_option['ticker']}."
+            )
         symbols = list(dict.fromkeys([*holdings.keys(), benchmark_symbol]))
         currencies = {symbol: mapper.currency_for_yahoo(symbol) for symbol in symbols}
         wrong_currency = [
@@ -181,6 +238,13 @@ if run:
             raise ValueError(
                 f"Selected instruments must be quoted in {currency}: {', '.join(wrong_currency)}."
             )
+        for symbol in symbols:
+            if currencies[symbol] is None:
+                quote_currency = yahoo.get_asset_info(symbol).get("currency")
+                if quote_currency and str(quote_currency).upper() != currency:
+                    raise ValueError(
+                        f"Yahoo Finance reports {symbol} in {quote_currency}, not selected currency {currency}."
+                    )
         raw = yahoo.download_history(
             symbols,
             pd.Timestamp(start_date),
