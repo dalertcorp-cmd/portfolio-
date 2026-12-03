@@ -205,31 +205,47 @@ if run:
         if not portfolio_option_ids:
             raise ValueError("Select at least one portfolio asset.")
         holdings: dict[str, float] = {}
+        market_symbols: dict[str, str] = {}
         for option_id, weight in target_percentages.items():
             option = options_by_id[option_id]
-            symbol = option["symbol"]
-            if not symbol:
+            t212_symbol = option["ticker"]
+            yahoo_symbol = option["symbol"]
+            if not yahoo_symbol:
                 raise ValueError(
-                    f"No Yahoo Finance ticker could be inferred for {option['ticker']}; "
+                    f"No Yahoo Finance ticker could be inferred for {t212_symbol}; "
                     "add an explicit mapping in data/ticker_map.json."
                 )
-            if symbol in holdings:
+            if t212_symbol in holdings:
                 raise ValueError(
-                    f"Multiple selected instruments map to Yahoo ticker {symbol}; select only one listing."
+                    f"Trading 212 ticker {t212_symbol} was selected more than once."
                 )
-            holdings[symbol] = weight / 100.0
+            holdings[t212_symbol] = weight / 100.0
+            market_symbols[t212_symbol] = yahoo_symbol
         if not holdings:
             raise ValueError("Add at least one portfolio asset.")
         if abs(sum(holdings.values()) - 1.0) > 1e-6:
             raise ValueError(f"Target weights must sum to 100% (currently {sum(target_percentages.values()):.2f}%).")
         benchmark_option = options_by_id[benchmark]
-        benchmark_symbol = benchmark_option["symbol"]
-        if not benchmark_symbol:
+        benchmark_ticker = benchmark_option["ticker"]
+        benchmark_market_symbol = benchmark_option["symbol"]
+        if not benchmark_market_symbol:
             raise ValueError(
-                f"No Yahoo Finance ticker could be inferred for benchmark {benchmark_option['ticker']}."
+                f"No Yahoo Finance ticker could be inferred for benchmark {benchmark_ticker}."
             )
-        symbols = list(dict.fromkeys([*holdings.keys(), benchmark_symbol]))
-        currencies = {symbol: mapper.currency_for_yahoo(symbol) for symbol in symbols}
+        market_symbols[benchmark_ticker] = benchmark_market_symbol
+        market_to_t212: dict[str, str] = {}
+        for t212_symbol, yahoo_symbol in market_symbols.items():
+            if yahoo_symbol in market_to_t212 and market_to_t212[yahoo_symbol] != t212_symbol:
+                raise ValueError(
+                    f"Trading 212 tickers {market_to_t212[yahoo_symbol]} and {t212_symbol} map to the same "
+                    f"Yahoo Finance symbol ({yahoo_symbol}); select one listing."
+                )
+            market_to_t212[yahoo_symbol] = t212_symbol
+        yahoo_symbols = list(market_to_t212)
+        currencies = {
+            t212_symbol: mapper.currency_for_yahoo(yahoo_symbol)
+            for t212_symbol, yahoo_symbol in market_symbols.items()
+        }
         wrong_currency = [
             symbol for symbol, quote_currency in currencies.items()
             if quote_currency and quote_currency != currency
@@ -238,15 +254,15 @@ if run:
             raise ValueError(
                 f"Selected instruments must be quoted in {currency}: {', '.join(wrong_currency)}."
             )
-        for symbol in symbols:
-            if currencies[symbol] is None:
-                quote_currency = yahoo.get_asset_info(symbol).get("currency")
+        for t212_symbol, yahoo_symbol in market_symbols.items():
+            if currencies[t212_symbol] is None:
+                quote_currency = yahoo.get_asset_info(yahoo_symbol).get("currency")
                 if quote_currency and str(quote_currency).upper() != currency:
                     raise ValueError(
-                        f"Yahoo Finance reports {symbol} in {quote_currency}, not selected currency {currency}."
+                        f"Yahoo Finance reports {t212_symbol} in {quote_currency}, not selected currency {currency}."
                     )
         raw = yahoo.download_history(
-            symbols,
+            yahoo_symbols,
             pd.Timestamp(start_date),
             pd.Timestamp(end_date) + pd.Timedelta(days=1),
         )
@@ -255,16 +271,21 @@ if run:
         close = raw["Adj Close"].copy()
         if isinstance(close, pd.Series):
             close = close.to_frame()
-        missing = [symbol for symbol in symbols if symbol not in close.columns or close[symbol].dropna().empty]
+        missing = [
+            market_to_t212[symbol]
+            for symbol in yahoo_symbols
+            if symbol not in close.columns or close[symbol].dropna().empty
+        ]
         if missing:
-            raise ValueError(f"No historical close data returned for: {', '.join(missing)}.")
-        close = close[symbols].sort_index().ffill().dropna()
+            raise ValueError(f"No historical price data found for Trading 212 ticker(s): {', '.join(missing)}.")
+        close = close[yahoo_symbols].sort_index().ffill().dropna()
+        close = close.rename(columns=market_to_t212)
         if close.empty:
             raise ValueError("No overlapping valid prices in the selected date range.")
         result = simulate(
             close.loc[:, list(holdings)],
             holdings,
-            close[benchmark_symbol],
+            close[benchmark_ticker],
             capital,
             mode,
             frequency=frequency,
@@ -273,7 +294,7 @@ if run:
         )
         st.session_state.simulation_result = result
         st.session_state.simulation_assets = list(holdings)
-        st.session_state.simulation_benchmark = benchmark_symbol
+        st.session_state.simulation_benchmark = benchmark_ticker
     except Exception as exc:
         st.error(f"Unable to run analysis: {exc}")
 
@@ -287,7 +308,11 @@ if "simulation_result" in st.session_state:
     with value_tab:
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=portfolio.index, y=portfolio["portfolio_value"], name="Portfolio"))
-        fig.add_trace(go.Scatter(x=benchmark_series.index, y=benchmark_series["portfolio_value"], name="Benchmark (matched cash flows)"))
+        fig.add_trace(go.Scatter(
+            x=benchmark_series.index,
+            y=benchmark_series["portfolio_value"],
+            name=f"Benchmark ({st.session_state.simulation_benchmark}, matched cash flows)",
+        ))
         fig.update_layout(yaxis_title="Portfolio value", hovermode="x unified")
         st.plotly_chart(fig, use_container_width=True)
     with return_tab:
@@ -324,27 +349,50 @@ if "simulation_result" in st.session_state:
 
 st.divider()
 st.header("Asset Explorer")
-asset_symbol = st.text_input("Explore a Yahoo Finance ticker", "AAPL").strip().upper()
+st.caption("Select an instrument by its Trading 212 symbol. Market prices and company fundamentals are sourced from Yahoo Finance.")
+explorer_option_id = st.selectbox(
+    "Trading 212 instrument",
+    options=instrument_ids,
+    format_func=lambda option_id: (
+        f"{options_by_id[option_id]['name']} "
+        f"({options_by_id[option_id]['ticker']}) · {options_by_id[option_id]['currency']}"
+    ),
+)
 if st.button("Load asset details"):
     try:
-        resolved = mapper.to_yahoo(asset_symbol)
-        info = yahoo.get_asset_info(resolved)
-        quote = yahoo.get_latest_quote(resolved)
-        st.metric(f"{resolved} latest price", f"{quote.price:,.4f} {quote.currency or ''}")
-        st.json(info)
-        chart = yahoo.download_history([resolved], pd.Timestamp(end_date) - pd.Timedelta(days=365), pd.Timestamp(end_date) + pd.Timedelta(days=1))
+        explorer_option = options_by_id[explorer_option_id]
+        t212_symbol = explorer_option["ticker"]
+        yahoo_symbol = explorer_option["symbol"]
+        if not yahoo_symbol:
+            raise ValueError(
+                f"No Yahoo Finance ticker could be inferred for {t212_symbol}; add a mapping first."
+            )
+        info = yahoo.get_asset_info(yahoo_symbol)
+        quote = yahoo.get_latest_quote(yahoo_symbol)
+        st.metric(f"{t212_symbol} latest price", f"{quote.price:,.4f} {quote.currency or ''}")
+        st.caption(f"Trading 212 symbol: `{t212_symbol}` · Price-data symbol: `{yahoo_symbol}`")
+        st.json({"Trading 212 instrument": explorer_option, "Yahoo Finance fundamentals": info})
+        chart = yahoo.download_history(
+            [yahoo_symbol],
+            pd.Timestamp(end_date) - pd.Timedelta(days=365),
+            pd.Timestamp(end_date) + pd.Timedelta(days=1),
+        )
         raw_tab, adjusted_tab = st.tabs(["Raw OHLC", "Adjusted Close"])
         with raw_tab:
             st.plotly_chart(
                 go.Figure(go.Candlestick(
-                    x=chart.index, open=chart["Open"][resolved], high=chart["High"][resolved],
-                    low=chart["Low"][resolved], close=chart["Close"][resolved], name=resolved,
+                    x=chart.index, open=chart["Open"][yahoo_symbol], high=chart["High"][yahoo_symbol],
+                    low=chart["Low"][yahoo_symbol], close=chart["Close"][yahoo_symbol], name=t212_symbol,
                 )).update_layout(xaxis_rangeslider_visible=False),
                 use_container_width=True,
             )
         with adjusted_tab:
             st.plotly_chart(
-                go.Figure(go.Scatter(x=chart.index, y=chart["Adj Close"][resolved], name=f"{resolved} adjusted close"))
+                go.Figure(go.Scatter(
+                    x=chart.index,
+                    y=chart["Adj Close"][yahoo_symbol],
+                    name=f"{t212_symbol} adjusted close",
+                ))
                 .update_layout(yaxis_title="Adjusted close", hovermode="x unified"),
                 use_container_width=True,
             )
