@@ -1,0 +1,222 @@
+"""Streamlit entry point for the portfolio performance and benchmark app."""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+from pathlib import Path
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from analytics.metrics import summary_metrics
+from data.ticker_mapper import TickerMapper
+from data.t212_client import Trading212Client
+from data.yf_client import YahooFinanceClient
+from engine.simulator import AllocationMode, ContributionPolicy, RebalanceFrequency, simulate
+
+st.set_page_config(page_title="Portfolio Lab", page_icon="📈", layout="wide")
+st.title("Portfolio Performance & Benchmark Lab")
+st.caption("Research-grade portfolio simulations with transparent cash-flow treatment.")
+
+mapper = TickerMapper(Path(__file__).parent / "data" / "ticker_map.json")
+yahoo = YahooFinanceClient()
+t212 = Trading212Client.from_environment()
+
+with st.sidebar:
+    st.header("Simulation")
+    default_end = date.today()
+    default_start = default_end - timedelta(days=365 * 5)
+    start_date = st.date_input("Start date", default_start)
+    end_date = st.date_input("End date", default_end)
+    mode_label = st.radio("Allocation mode", ["Buy & Hold", "Periodic Rebalance"])
+    mode = AllocationMode.BUY_AND_HOLD if mode_label == "Buy & Hold" else AllocationMode.PERIODIC
+    capital = st.number_input("Initial capital", min_value=0.01, value=10_000.0, step=500.0)
+    frequency = RebalanceFrequency.MONTHLY
+    contribution = 0.0
+    policy = ContributionPolicy.UNDERWEIGHT_FIRST
+    if mode is AllocationMode.PERIODIC:
+        frequency = RebalanceFrequency(
+            st.selectbox("Rebalance frequency", [item.value for item in RebalanceFrequency], index=1)
+        )
+        contribution = st.number_input("Contribution on each rebalance date", min_value=0.0, value=0.0, step=100.0)
+        policy = ContributionPolicy(
+            st.selectbox(
+                "Rebalance/contribution method",
+                [item.value for item in ContributionPolicy],
+                format_func=lambda value: {
+                    ContributionPolicy.UNDERWEIGHT_FIRST.value: "Buy underweight assets first",
+                    ContributionPolicy.FULL_TARGET.value: "Full target-weight rebalance",
+                }[value],
+            )
+        )
+
+if start_date >= end_date:
+    st.error("Start date must be earlier than end date.")
+    st.stop()
+
+if "assets" not in st.session_state:
+    st.session_state.assets = {"AAPL": 0.5, "MSFT": 0.5}
+
+col_assets, col_bench = st.columns([3, 1])
+with col_assets:
+    st.subheader("Portfolio assets")
+    asset_text = st.text_input("Tickers and target weights (comma-separated)", "AAPL:50, MSFT:50")
+    st.caption("Weights are percentages; target allocations must sum to 100%.")
+with col_bench:
+    benchmark = st.text_input("Benchmark ticker", "SPY").strip().upper()
+
+st.subheader("Data providers")
+provider_col, refresh_col = st.columns([4, 1])
+with provider_col:
+    st.write(
+        "Yahoo Finance supplies prices and fundamentals. "
+        + ("Trading 212 API access is configured." if t212.enabled else "Trading 212 API key is not configured; Yahoo Finance remains available.")
+    )
+with refresh_col:
+    if st.button("Refresh quotes"):
+        st.cache_data.clear()
+        st.rerun()
+
+with st.expander("Trading 212 account and instrument data"):
+    if not t212.enabled:
+        st.info("Set T212_API_KEY and T212_API_SECRET in .env or Streamlit secrets to enable account data.")
+    else:
+        if st.button("Load Trading 212 positions"):
+            try:
+                st.dataframe(pd.DataFrame(t212.get_positions()), use_container_width=True)
+            except Exception as exc:
+                st.error(f"Trading 212 request failed: {exc}")
+
+run = st.button("Run performance analysis", type="primary")
+if run:
+    try:
+        holdings: dict[str, float] = {}
+        for item in asset_text.split(","):
+            symbol, separator, weight = item.strip().partition(":")
+            if not separator:
+                raise ValueError(f"Expected TICKER:WEIGHT, received {item!r}.")
+            mapped_symbol = mapper.to_yahoo(symbol.strip())
+            holdings[mapped_symbol] = float(weight.strip()) / 100.0
+        if not holdings:
+            raise ValueError("Add at least one portfolio asset.")
+        if abs(sum(holdings.values()) - 1.0) > 1e-8:
+            raise ValueError("Target weights must sum to 100%.")
+        benchmark_symbol = mapper.to_yahoo(benchmark)
+        symbols = list(dict.fromkeys([*holdings.keys(), benchmark_symbol]))
+        currencies = {symbol: mapper.currency_for_yahoo(symbol) for symbol in symbols}
+        currency_warning = mapper.currency_warning(currencies)
+        if currency_warning:
+            raise ValueError(currency_warning + " FX conversion is not yet implemented.")
+        unknown_currencies = [symbol for symbol, currency in currencies.items() if currency is None]
+        if unknown_currencies:
+            st.warning(
+                "Quote currency is not configured for {}. Confirm these symbols use the same currency; "
+                "automatic FX conversion is not available in this MVP.".format(", ".join(unknown_currencies))
+            )
+        raw = yahoo.download_history(
+            symbols,
+            pd.Timestamp(start_date),
+            pd.Timestamp(end_date) + pd.Timedelta(days=1),
+        )
+        if "Adj Close" not in raw.columns.get_level_values(0):
+            raise ValueError("Yahoo Finance did not return adjusted close prices for this selection.")
+        close = raw["Adj Close"].copy()
+        if isinstance(close, pd.Series):
+            close = close.to_frame()
+        missing = [symbol for symbol in symbols if symbol not in close.columns or close[symbol].dropna().empty]
+        if missing:
+            raise ValueError(f"No historical close data returned for: {', '.join(missing)}.")
+        close = close[symbols].sort_index().ffill().dropna()
+        if close.empty:
+            raise ValueError("No overlapping valid prices in the selected date range.")
+        result = simulate(
+            close.loc[:, list(holdings)],
+            holdings,
+            close[benchmark_symbol],
+            capital,
+            mode,
+            frequency=frequency,
+            contribution=contribution,
+            contribution_policy=policy,
+        )
+        st.session_state.simulation_result = result
+        st.session_state.simulation_assets = list(holdings)
+        st.session_state.simulation_benchmark = benchmark_symbol
+    except Exception as exc:
+        st.error(f"Unable to run analysis: {exc}")
+
+if "simulation_result" in st.session_state:
+    result = st.session_state.simulation_result
+    portfolio = result.portfolio
+    benchmark_series = result.benchmark
+    metric_data = summary_metrics(result, st.session_state.simulation_benchmark)
+    st.subheader("Performance")
+    value_tab, return_tab = st.tabs(["Portfolio value", "Time-weighted return"])
+    with value_tab:
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=portfolio.index, y=portfolio["portfolio_value"], name="Portfolio"))
+        fig.add_trace(go.Scatter(x=benchmark_series.index, y=benchmark_series["portfolio_value"], name="Benchmark (matched cash flows)"))
+        fig.update_layout(yaxis_title="Portfolio value", hovermode="x unified")
+        st.plotly_chart(fig, use_container_width=True)
+    with return_tab:
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=portfolio.index, y=(portfolio["twr_index"] - 1) * 100, name="Portfolio TWR"))
+        fig.add_trace(go.Scatter(x=benchmark_series.index, y=(benchmark_series["twr_index"] - 1) * 100, name="Benchmark TWR"))
+        fig.update_layout(yaxis_title="Cumulative return (%)", hovermode="x unified")
+        st.plotly_chart(fig, use_container_width=True)
+
+    st.subheader("Summary metrics")
+    metric_rows = [
+        {"Metric": "Gain / total invested", "Portfolio": f"{metric_data['Total Return']:.2%}", "Benchmark": f"{metric_data['Benchmark Total Return']:.2%}"},
+        {"Metric": "Time-weighted return", "Portfolio": f"{metric_data['Time-Weighted Return']:.2%}", "Benchmark": f"{metric_data['Benchmark Time-Weighted Return']:.2%}"},
+        {"Metric": "Money-weighted return (annualized)", "Portfolio": f"{metric_data['Money-Weighted Return']:.2%}", "Benchmark": f"{metric_data['Benchmark Money-Weighted Return']:.2%}"},
+        {"Metric": "Invested capital", "Portfolio": f"{metric_data['Invested Capital']:,.2f}", "Benchmark": f"{metric_data['Benchmark Invested Capital']:,.2f}"},
+        {"Metric": "Ending value", "Portfolio": f"{metric_data['Ending Value']:,.2f}", "Benchmark": f"{metric_data['Benchmark Ending Value']:,.2f}"},
+        {"Metric": "Outperformance vs. benchmark (TWR)", "Portfolio": f"{metric_data['Outperformance vs Benchmark (TWR)']:.2%}", "Benchmark": "N/A"},
+        {"Metric": "Outperformance vs. benchmark (MWR)", "Portfolio": f"{metric_data['Outperformance vs Benchmark (MWR)']:.2%}", "Benchmark": "N/A"},
+    ]
+    st.dataframe(pd.DataFrame(metric_rows), hide_index=True, use_container_width=True)
+    last_weights = portfolio.attrs.get("weights", {})
+    if last_weights:
+        st.subheader("Ending asset weights")
+        st.dataframe(
+            pd.DataFrame(
+                [{"Asset": symbol, "Target weight": result.target_weights[symbol], "Ending weight": weight}
+                 for symbol, weight in last_weights.items()]
+            ),
+            hide_index=True,
+            use_container_width=True,
+        )
+    with st.expander("Daily simulation ledger"):
+        st.dataframe(portfolio, use_container_width=True)
+
+st.divider()
+st.header("Asset Explorer")
+asset_symbol = st.text_input("Explore a Yahoo Finance ticker", "AAPL").strip().upper()
+if st.button("Load asset details"):
+    try:
+        resolved = mapper.to_yahoo(asset_symbol)
+        info = yahoo.get_asset_info(resolved)
+        quote = yahoo.get_latest_quote(resolved)
+        st.metric(f"{resolved} latest price", f"{quote.price:,.4f} {quote.currency or ''}")
+        st.json(info)
+        chart = yahoo.download_history([resolved], pd.Timestamp(end_date) - pd.Timedelta(days=365), pd.Timestamp(end_date) + pd.Timedelta(days=1))
+        raw_tab, adjusted_tab = st.tabs(["Raw OHLC", "Adjusted Close"])
+        with raw_tab:
+            st.plotly_chart(
+                go.Figure(go.Candlestick(
+                    x=chart.index, open=chart["Open"][resolved], high=chart["High"][resolved],
+                    low=chart["Low"][resolved], close=chart["Close"][resolved], name=resolved,
+                )).update_layout(xaxis_rangeslider_visible=False),
+                use_container_width=True,
+            )
+        with adjusted_tab:
+            st.plotly_chart(
+                go.Figure(go.Scatter(x=chart.index, y=chart["Adj Close"][resolved], name=f"{resolved} adjusted close"))
+                .update_layout(yaxis_title="Adjusted close", hovermode="x unified"),
+                use_container_width=True,
+            )
+        st.dataframe(chart.tail(20), use_container_width=True)
+    except Exception as exc:
+        st.error(f"Unable to load asset data: {exc}")

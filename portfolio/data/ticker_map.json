@@ -1,0 +1,32 @@
+{
+  "SPY": {
+    "aliases": ["SPY.US"],
+    "currency": "USD",
+    "isin": ["US78462F1030"]
+  },
+  "VWCE.DE": {
+    "aliases": ["VWCE", "Vanguard FTSE All-World UCITS ETF"],
+    "currency": "EUR",
+    "isin": ["IE00BK5BQT80"]
+  },
+  "VWRA.L": {
+    "aliases": ["VWRA"],
+    "currency": "USD",
+    "isin": ["IE00BK5BQT80"]
+  },
+  "^GSPC": {
+    "aliases": ["S&P 500"],
+    "currency": "USD",
+    "isin": []
+  },
+  "AAPL": {
+    "aliases": [],
+    "currency": "USD",
+    "isin": ["US0378331005"]
+  },
+  "MSFT": {
+    "aliases": [],
+    "currency": "USD",
+    "isin": ["US5949181045"]
+  }
+}
